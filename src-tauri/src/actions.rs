@@ -172,6 +172,43 @@ fn is_blank_transcription(transcription: &str) -> bool {
     transcription.trim().is_empty()
 }
 
+/// A local formatting pass should preserve the dictated words. Use the
+/// original transcript when the model summarizes or answers it instead.
+fn preserves_dictated_words(original: &str, formatted: &str) -> bool {
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split(|character: char| !character.is_alphanumeric() && character != '\'')
+            .filter(|word| !word.is_empty())
+            .map(|word| match word.to_lowercase().as_str() {
+                "function" => "fn".to_owned(),
+                "one" => "1".to_owned(),
+                "two" => "2".to_owned(),
+                "three" => "3".to_owned(),
+                "four" => "4".to_owned(),
+                "five" => "5".to_owned(),
+                word => word.to_owned(),
+            })
+    }
+
+    let mut available = HashMap::new();
+    for word in words(formatted) {
+        *available.entry(word).or_insert(0usize) += 1;
+    }
+
+    let mut total = 0;
+    let mut missing = 0;
+    for word in words(original) {
+        if matches!(word.as_str(), "colon" | "comma" | "period" | "number") {
+            continue;
+        }
+        total += 1;
+        match available.get_mut(&word) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => missing += 1,
+        }
+    }
+    missing <= total / 10
+}
+
 fn non_blank_post_processed_text(text: String) -> Option<String> {
     if is_blank_transcription(&text) {
         warn!(
@@ -474,8 +511,19 @@ pub(crate) async fn process_transcription_output(
         )
         .await
         {
-            Ok(PostProcessOutcome::Done(text)) => non_blank_post_processed_text(text)
-                .map_or(PostProcessOutcome::Failed, PostProcessOutcome::Done),
+            Ok(PostProcessOutcome::Done(text)) => {
+                if settings.post_process_provider_id == APPLE_INTELLIGENCE_PROVIDER_ID
+                    && !preserves_dictated_words(&final_text, &text)
+                {
+                    log::info!(
+                        "Local formatter dropped dictated words; using the original transcript"
+                    );
+                    PostProcessOutcome::Skipped
+                } else {
+                    non_blank_post_processed_text(text)
+                        .map_or(PostProcessOutcome::Failed, PostProcessOutcome::Done)
+                }
+            }
             Ok(outcome) => outcome,
             Err(_) => {
                 warn!(
@@ -1218,6 +1266,24 @@ mod tests {
     fn non_blank_transcription_is_kept() {
         assert!(!is_blank_transcription("hello"));
         assert!(!is_blank_transcription("  hello  "));
+    }
+
+    #[test]
+    fn local_formatting_preserves_content_words_and_accepts_layout_changes() {
+        use super::preserves_dictated_words;
+
+        assert!(preserves_dictated_words(
+            "Two shortcuts colon number one hold function number two press function space",
+            "Two shortcuts:\n\n1. Hold Fn.\n2. Press Fn–Space.",
+        ));
+        assert!(!preserves_dictated_words(
+            "I can meet on Tuesday at four with the design team.",
+            "Tuesday at four.",
+        ));
+        assert!(!preserves_dictated_words(
+            "Can you do this now?",
+            "Of course.",
+        ));
     }
 
     #[test]
