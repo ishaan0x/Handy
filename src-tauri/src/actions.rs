@@ -719,7 +719,8 @@ impl ShortcutAction for TranscribeAction {
         // the larger panel, but it still switches from listening to a working
         // spinner while the stream finalizes. Non-streaming paths use the
         // compact transcribing pill (None no-ops in show_*).
-        let style = get_settings(app).overlay_style;
+        let settings = get_settings(app);
+        let style = settings.overlay_style;
         // Capture this before finalizing the stream so every later working state
         // targets the same overlay that was shown for this transcription.
         let use_streaming_overlay = should_use_streaming_overlay(style, tm.is_streaming());
@@ -735,8 +736,13 @@ impl ShortcutAction for TranscribeAction {
         // Play audio feedback for recording stop
         play_feedback_sound(app, SoundType::Stop);
 
-        let binding_id = binding_id.to_string(); // Clone binding_id for the async task
-        let post_process = self.post_process;
+        let binding_id = binding_id.to_string();
+        // Personal dictation uses formatting on the regular shortcuts when
+        // the user has enabled the on-device provider.
+        let post_process = self.post_process
+            || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                && settings.post_process_enabled
+                && settings.post_process_provider_id == APPLE_INTELLIGENCE_PROVIDER_ID);
         let cancel_generation = rm.cancel_generation();
 
         tauri::async_runtime::spawn(async move {
