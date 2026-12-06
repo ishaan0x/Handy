@@ -1216,6 +1216,7 @@ mod tests {
             match effect {
                 Some(Effect::Start { .. }) => starts += 1,
                 Some(Effect::Stop { .. }) => stops += 1,
+                Some(Effect::Discard) => panic!("ordinary push-to-talk discarded a recording"),
                 None => {}
             }
         }
