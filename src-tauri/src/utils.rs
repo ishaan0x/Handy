@@ -219,6 +219,17 @@ unsafe fn process_integrity_level(
 /// Centralized cancellation function that can be called from anywhere in the app.
 /// Handles cancelling both recording and transcription operations and updates UI state.
 pub fn cancel_current_operation(app: &AppHandle) {
+    cancel_operation(app, true);
+}
+
+/// The coordinator has already discarded the take; avoid sending a queued
+/// cancellation that could cancel a later Fn gesture.
+#[cfg(any(target_os = "macos", test))]
+pub fn discard_short_recording(app: &AppHandle) {
+    cancel_operation(app, false);
+}
+
+fn cancel_operation(app: &AppHandle, notify_coordinator: bool) {
     info!("Initiating operation cancellation...");
 
     // Unregister the cancel shortcut asynchronously
@@ -245,8 +256,10 @@ pub fn cancel_current_operation(app: &AppHandle) {
     tm.maybe_unload_immediately("cancellation");
 
     // Notify coordinator so it can keep lifecycle state coherent.
-    if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
-        coordinator.notify_cancel(recording_was_active);
+    if notify_coordinator {
+        if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+            coordinator.notify_cancel(recording_was_active);
+        }
     }
 
     info!("Operation cancellation completed - returned to idle state");

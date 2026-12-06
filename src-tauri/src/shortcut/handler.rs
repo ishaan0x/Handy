@@ -42,6 +42,16 @@ pub fn handle_shortcut_event(
 
     let settings = get_settings(app);
 
+    #[cfg(target_os = "macos")]
+    if binding_id == "personal_fn"
+        || (binding_id == "transcribe" && hotkey_string.eq_ignore_ascii_case("fn+space"))
+    {
+        if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+            coordinator.send_fn_input(binding_id == "personal_fn", is_pressed);
+        }
+        return;
+    }
+
     // Transcribe bindings are handled by the coordinator.
     if is_transcribe_binding(binding_id) {
         if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {

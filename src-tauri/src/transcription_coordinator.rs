@@ -202,12 +202,22 @@ enum Effect {
         binding_id: String,
         hotkey_string: String,
     },
+    #[cfg(any(target_os = "macos", test))]
+    Discard,
 }
 
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
-    Cancel { recording_was_active: bool },
+    #[cfg(target_os = "macos")]
+    FnInput {
+        bare_fn: bool,
+        pressed: bool,
+        at: Instant,
+    },
+    Cancel {
+        recording_was_active: bool,
+    },
     ProcessingFinished,
 }
 
@@ -253,7 +263,21 @@ fn classify_ptt_event(
 /// * toggle — releases are ignored, the next press stops (locked from the start)
 /// * hold-or-toggle — a release after a long hold stops; a release after a
 ///   short tap locks the session, and the next press stops
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+enum FnGesture {
+    #[default]
+    Idle,
+    Held(Instant),
+    AwaitingSecondTap(Instant),
+    SecondTap(Instant),
+    StopOnRelease,
+    Chord,
+}
+
 struct CoordinatorState {
+    #[cfg(any(target_os = "macos", test))]
+    fn_gesture: FnGesture,
     stage: Stage,
     hold: Option<Hold>,
     last_press: Option<Instant>,
@@ -264,6 +288,8 @@ struct CoordinatorState {
 impl CoordinatorState {
     fn new() -> Self {
         Self {
+            #[cfg(any(target_os = "macos", test))]
+            fn_gesture: FnGesture::Idle,
             stage: Stage::Idle,
             hold: None,
             last_press: None,
@@ -275,6 +301,83 @@ impl CoordinatorState {
     /// Deadline of the deferred release, if any — drives `recv_timeout`.
     fn grace_deadline(&self) -> Option<Instant> {
         self.pending_release.as_ref().map(|p| p.deadline)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn fn_deadline(&self) -> Option<Instant> {
+        match self.fn_gesture {
+            FnGesture::AwaitingSecondTap(deadline) => Some(deadline),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn on_fn_timeout(&mut self) -> Option<Effect> {
+        self.fn_gesture = FnGesture::Idle;
+        if !matches!(&self.stage, Stage::Recording(id) if id == "transcribe") || self.is_locked() {
+            return None;
+        }
+        self.stage = Stage::Idle;
+        self.hold = None;
+        Some(Effect::Discard)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn on_fn_input(&mut self, bare_fn: bool, pressed: bool, at: Instant) -> Option<Effect> {
+        const TAP_WINDOW: Duration = Duration::from_millis(500);
+        const TRANSCRIBE: &str = "transcribe";
+        let recording = matches!(&self.stage, Stage::Recording(id) if id == TRANSCRIBE);
+        if !recording && !matches!(self.stage, Stage::Idle) {
+            return None;
+        }
+
+        if !bare_fn {
+            if !pressed {
+                return None;
+            }
+            self.fn_gesture = FnGesture::Chord;
+            if self.is_locked() {
+                return Some(self.begin_processing(TRANSCRIBE.into(), "fn+space".into()));
+            }
+            if let Some(hold) = self.hold.as_mut() {
+                hold.locked = true;
+                return None;
+            }
+            return Some(self.begin_recording(TRANSCRIBE.into(), "fn+space".into(), at, true));
+        }
+
+        let prior = std::mem::take(&mut self.fn_gesture);
+        match (pressed, prior) {
+            (true, _) if self.is_locked() => {
+                self.fn_gesture = FnGesture::StopOnRelease;
+            }
+            (true, FnGesture::AwaitingSecondTap(deadline)) if at <= deadline && recording => {
+                self.fn_gesture = FnGesture::SecondTap(at);
+            }
+            (true, _) if !recording => {
+                self.fn_gesture = FnGesture::Held(at);
+                return Some(self.begin_recording(TRANSCRIBE.into(), "fn".into(), at, false));
+            }
+            (false, FnGesture::Held(start))
+                if recording && at.saturating_duration_since(start) < TAP_WINDOW =>
+            {
+                self.fn_gesture = FnGesture::AwaitingSecondTap(start + TAP_WINDOW);
+            }
+            (false, FnGesture::SecondTap(start))
+                if recording && at.saturating_duration_since(start) < TAP_WINDOW =>
+            {
+                if let Some(hold) = self.hold.as_mut() {
+                    hold.locked = true;
+                }
+            }
+            (false, FnGesture::Held(_) | FnGesture::SecondTap(_) | FnGesture::StopOnRelease)
+                if recording =>
+            {
+                return Some(self.begin_processing(TRANSCRIBE.into(), "fn".into()));
+            }
+            _ => {}
+        }
+        None
     }
 
     /// Whether the current session (recording, or remembered for the drain)
@@ -502,6 +605,10 @@ impl CoordinatorState {
 
     fn on_cancel(&mut self, recording_was_active: bool) {
         self.pending_release = None;
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.fn_gesture = FnGesture::Idle;
+        }
         // An explicit cancel abandons any remembered start too — the user
         // asked for silence, not a deferred recording.
         self.pending_press = None;
@@ -559,6 +666,10 @@ impl CoordinatorState {
 
     fn begin_processing(&mut self, binding_id: String, hotkey_string: String) -> Effect {
         self.stage = Stage::Processing;
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.fn_gesture = FnGesture::Idle;
+        }
         self.hold = None;
         Effect::Stop {
             binding_id,
@@ -589,10 +700,20 @@ impl TranscriptionCoordinator {
                 let mut state = CoordinatorState::new();
 
                 loop {
-                    let cmd = if let Some(deadline) = state.grace_deadline() {
+                    let deadline = state.grace_deadline();
+                    #[cfg(target_os = "macos")]
+                    let deadline = deadline.into_iter().chain(state.fn_deadline()).min();
+                    let cmd = if let Some(deadline) = deadline {
                         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                             Ok(cmd) => cmd,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
+                                #[cfg(target_os = "macos")]
+                                if state.fn_deadline() == Some(deadline) {
+                                    if let Some(effect) = state.on_fn_timeout() {
+                                        run_effect(&app, &mut state, effect);
+                                    }
+                                    continue;
+                                }
                                 let was_locked = state.is_recording_locked();
                                 if let Some(effect) = state.on_grace_expired() {
                                     run_effect(&app, &mut state, effect);
@@ -620,6 +741,21 @@ impl TranscriptionCoordinator {
                             // tap into a hold (#2089).
                             let now = input.received_at;
                             if let Some(effect) = state.on_input(input, now) {
+                                run_effect(&app, &mut state, effect);
+                            }
+                        }
+                        #[cfg(target_os = "macos")]
+                        Command::FnInput {
+                            bare_fn,
+                            pressed,
+                            at,
+                        } => {
+                            if state.fn_deadline().is_some_and(|deadline| at > deadline) {
+                                if let Some(effect) = state.on_fn_timeout() {
+                                    run_effect(&app, &mut state, effect);
+                                }
+                            }
+                            if let Some(effect) = state.on_fn_input(bare_fn, pressed, at) {
                                 run_effect(&app, &mut state, effect);
                             }
                         }
@@ -672,6 +808,21 @@ impl TranscriptionCoordinator {
             hold_threshold,
             false,
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn send_fn_input(&self, bare_fn: bool, pressed: bool) {
+        if self
+            .tx
+            .send(Command::FnInput {
+                bare_fn,
+                pressed,
+                at: Instant::now(),
+            })
+            .is_err()
+        {
+            warn!("Transcription coordinator channel closed");
+        }
     }
 
     /// Send an external trigger (SIGUSR2, CLI flag). Always a toggle press,
@@ -734,6 +885,11 @@ impl TranscriptionCoordinator {
 
 fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
     match effect {
+        #[cfg(any(target_os = "macos", test))]
+        Effect::Discard => {
+            crate::utils::discard_short_recording(app);
+            emit_recording_phase(app, RecordingPhase::Cancelled);
+        }
         Effect::Start {
             binding_id,
             hotkey_string,
@@ -782,6 +938,75 @@ fn stop(app: &AppHandle, binding_id: &str, hotkey_string: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fn_hold_and_lone_tap_have_distinct_outcomes() {
+        let start = Instant::now();
+        let mut state = CoordinatorState::new();
+        assert!(matches!(
+            state.on_fn_input(true, true, start),
+            Some(Effect::Start { .. })
+        ));
+        assert!(matches!(
+            state.on_fn_input(true, false, start + Duration::from_millis(600)),
+            Some(Effect::Stop { .. })
+        ));
+
+        let mut state = CoordinatorState::new();
+        state.on_fn_input(true, true, start);
+        assert_eq!(
+            state.on_fn_input(true, false, start + Duration::from_millis(70)),
+            None
+        );
+        assert_eq!(
+            state.fn_deadline(),
+            Some(start + Duration::from_millis(500))
+        );
+        assert_eq!(state.on_fn_timeout(), Some(Effect::Discard));
+    }
+
+    #[test]
+    fn fn_double_tap_and_fn_space_control_the_same_recording() {
+        let start = Instant::now();
+        let mut state = CoordinatorState::new();
+        state.on_fn_input(true, true, start);
+        state.on_fn_input(true, false, start + Duration::from_millis(70));
+        state.on_fn_input(true, true, start + Duration::from_millis(150));
+        assert_eq!(
+            state.on_fn_input(true, false, start + Duration::from_millis(220)),
+            None
+        );
+        assert!(state.is_recording_locked());
+
+        // During hands-free dictation, pressing Fn to form the chord does not
+        // stop it before Space arrives.
+        assert_eq!(
+            state.on_fn_input(true, true, start + Duration::from_secs(1)),
+            None
+        );
+        assert!(state.is_recording_locked());
+        assert!(matches!(
+            state.on_fn_input(false, true, start + Duration::from_secs(1)),
+            Some(Effect::Stop { .. })
+        ));
+    }
+
+    #[test]
+    fn pressing_space_promotes_the_fn_hold_without_a_second_start() {
+        let start = Instant::now();
+        let mut state = CoordinatorState::new();
+        state.on_fn_input(true, true, start);
+        assert_eq!(
+            state.on_fn_input(false, true, start + Duration::from_millis(80)),
+            None
+        );
+        assert_eq!(
+            state.on_fn_input(true, false, start + Duration::from_millis(100)),
+            None
+        );
+        assert!(state.is_recording_locked());
+        assert_eq!(state.fn_deadline(), None);
+    }
 
     #[test]
     fn push_to_talk_release_while_recording_defers_release() {

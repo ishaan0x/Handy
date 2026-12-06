@@ -1020,6 +1020,19 @@ pub fn get_default_settings() -> AppSettings {
         },
     );
 
+    #[cfg(target_os = "macos")]
+    bindings.insert(
+        "personal_fn".to_string(),
+        ShortcutBinding {
+            id: "personal_fn".to_string(),
+            name: "Fn Dictation".to_string(),
+            description: "Hold Fn to dictate or double-tap Fn for hands-free dictation."
+                .to_string(),
+            default_binding: "fn".to_string(),
+            current_binding: "fn".to_string(),
+        },
+    );
+
     AppSettings {
         settings_schema_version: default_settings_schema_version(),
         bindings,
