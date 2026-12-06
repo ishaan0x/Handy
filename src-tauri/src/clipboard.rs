@@ -918,6 +918,33 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String
     Ok(PasteOutcome::Blocked)
 }
 
+#[cfg(target_os = "macos")]
+pub fn paste_recalled_transcript(text: String, app: AppHandle) -> Result<(), String> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    }
+
+    // Wait for the shortcut's modifiers to come up before sending Command-V.
+    // Otherwise macOS can deliver Control-Command-V back to this shortcut.
+    const COMBINED_SESSION_STATE: i32 = 0;
+    const PASTE_MODIFIER_MASK: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while unsafe { CGEventSourceFlagsState(COMBINED_SESSION_STATE) } & PASTE_MODIFIER_MASK != 0 {
+        if std::time::Instant::now() >= deadline {
+            return Err("Timed out waiting for paste shortcut modifiers to be released".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut settings = get_settings(&app);
+    settings.paste_method = PasteMethod::CtrlV;
+    settings.auto_submit = false;
+    settings.append_trailing_space = false;
+    paste_as_configured(text, app, settings)
+}
+
 fn paste_as_configured(
     text: String,
     app_handle: AppHandle,

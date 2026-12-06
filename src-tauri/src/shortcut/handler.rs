@@ -32,6 +32,14 @@ pub fn handle_shortcut_event(
     hotkey_string: &str,
     is_pressed: bool,
 ) {
+    #[cfg(target_os = "macos")]
+    if binding_id == "paste_last_transcript" {
+        if is_pressed {
+            crate::tray::paste_last_transcript(app);
+        }
+        return;
+    }
+
     let settings = get_settings(app);
 
     // Transcribe bindings are handled by the coordinator.
